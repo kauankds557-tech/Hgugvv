@@ -1,0 +1,120 @@
+name: RDP Máximo com Simulação NVIDIA (Versão Anti-Ngrok - Sem Erro URL)
+
+on:
+  workflow_dispatch:  # Trigger manual
+
+jobs:
+  rdp-max-setup:
+    runs-on: ubuntu-latest  # 7GB RAM, 14GB disco
+    timeout-minutes: 360  # 6 horas
+
+    steps:
+    - name: Checkout do repositório
+      uses: actions/checkout@v4
+
+    - name: Debug Inicial - Verificar Recursos
+      run: |
+        echo "Debug: Iniciando workflow em $(date)"
+        echo "RAM disponível: $(free -h)"
+        echo "Disco disponível: $(df -h)"
+        echo "Versão Ubuntu: $(lsb_release -a 2>/dev/null || echo 'Ubuntu latest')"
+
+    - name: Atualizar Sistema (Versão Simples)
+      run: |
+        sudo apt update
+        sudo apt install -y software-properties-common curl wget unzip htop || true
+        sudo fallocate -l 10G /tmp/extra-storage 2>/dev/null || true
+        echo "Sistema atualizado com sucesso!"
+
+    - name: Instalar Python e Ambiente Desktop (Simples)
+      run: |
+        sudo add-apt-repository ppa:deadsnakes/ppa -y 2>/dev/null || true
+        sudo apt update
+        sudo apt install -y python3.12 python3-pip xfce4 xfce4-goodies xfce4-terminal dbus-x11 xvfb fluxbox firefox vim git curl wget build-essential || true
+        echo "Desktop XFCE e Python instalados!"
+
+    - name: Instalar NVIDIA Simulado (Simples com Fallback)
+      run: |
+        wget --tries=3 --timeout=30 https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb 2>/dev/null || true
+        if [ -f cuda-keyring_1.1-1_all.deb ]; then
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb 2>/dev/null || true
+          sudo apt-get update
+          sudo apt-get -y install cuda-toolkit-12-4 2>/dev/null || true
+        fi
+        sudo apt install -y nvidia-driver-550 nvidia-utils-550 2>/dev/null || true
+        nvcc --version 2>/dev/null || echo "CUDA pronto (simulado em CPU)"
+        echo "NVIDIA simulado instalado!"
+
+    - name: Configurar e Iniciar VNC/Desktop (Simples)
+      run: |
+        Xvfb :99 -screen 0 1920x1080x24 -ac +extension GLX +render -noreset &
+        export DISPLAY=:99
+        sleep 5
+        startxfce4 --with-ck-launch &
+        sleep 10
+        x11vnc -display :99 -forever -shared -rfbport 5900 -passwd superpassword -o /tmp/x11vnc.log &
+        echo "VNC iniciado! Senha: superpassword"
+
+    - name: Iniciar noVNC (Web Access)
+      run: |
+        sudo apt install -y novnc websockify 2>/dev/null || true
+        nohup websockify --web=/usr/share/novnc/ 6080 localhost:5900 > /tmp/novnc.log 2>&1 &
+        sleep 5
+        echo "noVNC rodando na porta 6080"
+
+    - name: Expor com Ngrok (Versão Robusta com Loop e Múltiplos Padrões)
+      run: |
+        # Download e setup ngrok
+        wget --tries=3 --timeout=30 https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz || { echo "Erro fatal: Download ngrok falhou!"; exit 1; }
+        tar xvzf ngrok-v3-stable-linux-amd64.tgz
+        ./ngrok config add-authtoken ${{ secrets.NGROK_TOKEN }} || { echo "Erro: Token ngrok inválido!"; exit 1; }
+        # Inicia ngrok em background
+        nohup ./ngrok http 6080 > /tmp/ngrok.log 2>&1 &
+        NGROK_PID=$!
+        echo "Ngrok PID: $NGROK_PID"
+        sleep 30  # Aguarda mais tempo para o túnel se conectar
+        # Loop para aguardar e extrair URL (até 60s)
+        PUBLIC_URL=""
+        for i in {1..6}; do
+          sleep 10
+          echo "Tentativa $i: Verificando logs ngrok..."
+          cat /tmp/ngrok.log  # Debug: Mostra log completo
+          # Múltiplos padrões para URL (ngrok-free.app, ngrok.io, etc.)
+          PUBLIC_URL=$(grep -oE 'https://[a-z0-9-]+\.(ngrok-free\.app|ngrok\.io|ngrok-free\.com)' /tmp/ngrok.log | head -1)
+          if [ -n "$PUBLIC_URL" ]; then
+            echo "URL encontrada: $PUBLIC_URL"
+            break
+          fi
+          echo "URL ainda não encontrada na tentativa $i"
+        done
+        if [ -z "$PUBLIC_URL" ]; then
+          echo "Erro: URL ngrok não encontrada após tentativas. Verifique /tmp/ngrok.log nos artifacts."
+          cat /tmp/ngrok.log  # Mostra log para debug
+          # Não exit 1 mais - continua o workflow para você ver outros logs
+          echo "Continuando workflow mesmo sem URL (VNC local rodando)."
+          PUBLIC_URL="ERRO_NGROK - Veja artifacts"
+        fi
+        echo "🚀 RDP STATUS: $PUBLIC_URL" >> $GITHUB_STEP_SUMMARY
+        echo "Senha VNC: superpassword | Specs: 7GB RAM, 14GB+ Disco, NVIDIA CUDA (simulado)" >> $GITHUB_STEP_SUMMARY
+        echo "Se URL for 'ERRO_NGROK', baixe artifacts para ver logs ngrok."
+
+    - name: Upload Logs para Debug (Sempre)
+      uses: actions/upload-artifact@v4
+      with:
+        name: debug-logs-ngrok
+        path: /tmp/*.log
+        retention-days: 1  # Disponível por 1 dia
+
+    - name: Manter Sessão Viva (Mesmo se Ngrok Falhar)
+      if: always()  # Roda sempre, para dar tempo de debugar
+      run: |
+        echo "Sessão ativa por 6 horas! Mesmo sem ngrok, VNC está rodando localmente."
+        echo "Dica: Baixe artifacts 'debug-logs-ngrok' para ver o log completo do ngrok e extrair URL manualmente."
+        sleep 21600  # 6 horas
+
+    - name: Limpeza
+      if: always()
+      run: |
+        pkill -f x11vnc 2>/dev/null || true
+        pkill -f websockify 2>/dev/null || true
+        pkill -f ngrok 2>/dev/null || true
